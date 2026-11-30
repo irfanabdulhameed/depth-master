@@ -139,3 +139,70 @@ def test_trim_command(worker):
     line, _ = worker.expect("TRIMMED", timeout=10)
     before, after = map(float, line.split()[1:])
     assert after <= before + 0.01
+
+
+# ---------------------------------------------------------------- photos
+def test_photo_outputs_match_the_photo(worker, tmp_path, photos):
+    """Colour + grayscale + 16-bit PNG, all at the photo's own size; sky far, coaster near."""
+    res, err, lines = worker.photo(photos["jpg"], tmp_path / "p.png", export="png16")
+    assert err is None and res["kind"] == "photo" and res["frames"] == 1 and res["partial"] == 0
+    assert res["out"] == str(tmp_path / "p.png") and res["gray"] == str(tmp_path / "p_gray.png")
+    assert res["export"] == str(tmp_path / "p_png16.png")
+    color = cv2.imread(res["out"], cv2.IMREAD_UNCHANGED)
+    gray = cv2.imread(res["gray"], cv2.IMREAD_UNCHANGED)
+    p16 = cv2.imread(res["export"], cv2.IMREAD_UNCHANGED)
+    assert color.shape == (540, 960, 3) and gray.shape == (540, 960) and p16.shape == (540, 960)
+    assert p16.dtype == np.uint16 and p16.max() > 60000 and len(np.unique(p16)) > 1000
+    src = cv2.imread(photos["jpg"]).astype(int)
+    b, g, r = src[..., 0], src[..., 1], src[..., 2]
+    sky = (b > 150) & (b > r + 60) & (b > g + 10)
+    assert sky.mean() > 0.2
+    assert np.median(gray[~sky]) > np.median(gray[sky]) + 80
+    assert np.median(p16[~sky]) > np.median(p16[sky]) + 20000
+    assert any("photo=1" in l for l in lines)
+
+
+@pytest.mark.parametrize("ext", ["png", "webp", "tif"])
+def test_photo_formats(worker, tmp_path, photos, ext):
+    res, err, _ = worker.photo(photos[ext], tmp_path / f"{ext}.png")
+    assert err is None and res["export"] is None
+    assert cv2.imread(res["out"]).shape == (540, 960, 3)
+    assert os.path.exists(res["gray"])
+
+
+def test_photo_exr_is_raw_float(worker, tmp_path, photos):
+    res, err, _ = worker.photo(photos["jpg"], tmp_path / "e.png", export="exr")
+    assert err is None and res["export"] == str(tmp_path / "e.exr")
+    d = cv2.imread(res["export"], cv2.IMREAD_UNCHANGED)
+    assert d.dtype == np.float32 and d.shape == (540, 960) and np.isfinite(d).all()
+
+
+def test_photo_big_is_capped_not_crashed(worker, tmp_path, photos):
+    """6000x4000 at Best: the network sees a bounded size, the output follows `res`."""
+    res, err, lines = worker.photo(photos["big"], tmp_path / "big.png", input_size=518, res=1500)
+    assert err is None
+    assert cv2.imread(res["out"]).shape == (1000, 1500, 3)
+    assert any("src=6000x4000 feed=784x518" in l for l in lines)
+    assert res["peak_gb"] < 3
+
+
+def test_photo_metric_exr_in_meters(worker, tmp_path, photos):
+    if not os.path.exists(METRIC_WEIGHTS):
+        pytest.skip("metric weights missing")
+    res, err, lines = worker.photo(photos["jpg"], tmp_path / "m.png", model="metric", export="exr")
+    assert err is None and any("model=metric" in l for l in lines)
+    d = cv2.imread(res["export"], cv2.IMREAD_UNCHANGED)
+    assert 0.3 < np.median(d[200:300, 0:150]) < np.median(d[0:150, 800:960])
+
+
+def test_photo_bad_inputs_keep_worker_alive(worker, tmp_path, photos):
+    res, err, _ = worker.photo(str(tmp_path / "missing.jpg"), tmp_path / "x.png")
+    assert res is None and "cannot open" in err
+    notimg = tmp_path / "notes.jpg"
+    notimg.write_text("not an image")
+    res, err, _ = worker.photo(str(notimg), tmp_path / "y.png")
+    assert res is None and "cannot open" in err
+    res, err, _ = worker.photo(photos["jpg"], tmp_path / "z.png", export="prores")
+    assert res is None and "video" in err
+    worker.send({"cmd": "ping"})
+    worker.expect("PONG", timeout=10)

@@ -49,6 +49,7 @@ EXPORT_MAP = {"None (MP4 preview only)": "", "16-bit PNG sequence": "png16",
               "EXR sequence (raw float)": "exr", "ProRes 4444 .mov (12-bit)": "prores"}
 EXPORT_NAME = {"png16": "16-bit PNG", "exr": "EXR", "prores": "ProRes 4444"}
 PREVIEW_S = 3.0
+PHOTO_TYPES = [".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".heic", ".heif"]
 
 _HIST = deque(maxlen=90)
 _T0 = time.time()
@@ -316,10 +317,10 @@ SIZE_NAME = {294: "Fast", 350: "Fast+", 384: "Balanced", 406: "Balanced+", 462: 
 _STOP_FLAG = {}
 
 
-def out_path(src, kind="depth"):
+def out_path(src, kind="depth", ext=".mp4"):
     """outputs/<source name>_<kind>_<time>.mp4 — results stay recognisable in Finder."""
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(src))[0]).strip("_")
-    return os.path.join(OUTDIR, f"{stem[:60] or 'clip'}_{kind}_{int(time.time() * 1000) % 10**10}.mp4")
+    return os.path.join(OUTDIR, f"{stem[:60] or 'clip'}_{kind}_{int(time.time() * 1000) % 10**10}{ext}")
 
 
 def run_job(job, progress, prefix=""):
@@ -446,8 +447,11 @@ def run_job(job, progress, prefix=""):
         if err and partial:
             desc = err + " — partial saved"
         progress(1.0, desc=prefix + desc)
-        stat = (f"{'⏹ partial' if partial or stopped else '✅ done'} · {frames} frames in {secs:.0f}s "
-                f"({frames / max(secs, 0.1):.1f} fps) · peak {wpeak:.1f} GB · {info.get('encoder', '')}")
+        if finished.get("kind") == "photo":
+            stat = f"✅ done · photo in {secs:.1f}s · peak {wpeak:.1f} GB"
+        else:
+            stat = (f"{'⏹ partial' if partial or stopped else '✅ done'} · {frames} frames in {secs:.0f}s "
+                    f"({frames / max(secs, 0.1):.1f} fps) · peak {wpeak:.1f} GB · {info.get('encoder', '')}")
         if finished.get("export"):
             stat += f" · {export_name} saved"
         if note:
@@ -456,7 +460,8 @@ def run_job(job, progress, prefix=""):
                 "stopped": partial or stopped, "stat": stat}
     if stopped:
         return {"out": None, "export": None, "stopped": True, "stat": "⏹ stopped before any frames were ready"}
-    raise gr.Error(f"Couldn't process this clip — {err or 'unknown error'}. "
+    raise gr.Error(f"Couldn't process this {'photo' if job.get('kind') == 'photo' else 'clip'} — "
+                   f"{err or 'unknown error'}. "
                    "Try Fast speed or a lower resolution.")
 
 
@@ -467,6 +472,14 @@ def _job(src, out, grayscale, speed, fps_choice, resolution, depth, export, star
             "target_fps": FPS_MAP.get(fps_choice, 0), "maxf": 0,
             "model": DEPTH_MAP.get(depth, "relative"), "export": EXPORT_MAP.get(export, ""),
             "start": float(start or 0), "end": float(end or 0)}
+
+
+def _photo_job(src, out, speed, resolution, depth, export):
+    """A photo job: always writes colour + grayscale; export is png16 / exr only."""
+    exp = EXPORT_MAP.get(export, "")
+    return {"kind": "photo", "inp": src, "out": out, "res": RES_MAP.get(resolution, 0),
+            "input_size": SPEED_MAP.get(speed, 384), "model": DEPTH_MAP.get(depth, "relative"),
+            "export": exp if exp in ("png16", "exr") else ""}
 
 
 def _check_trim(start, end):
@@ -482,12 +495,47 @@ def _finder(path):
     return gr.Button(interactive=bool(path))
 
 
+def go_photos(photos, speed, resolution, depth, export, progress):
+    paths = [f if isinstance(f, str) else f.name for f in (photos or [])]
+    if not paths:
+        raise gr.Error("Drop one or more photos in first.")
+    shown, files_out, failed, last, stopped = [], [], [], None, False
+    for i, src in enumerate(paths):
+        prefix = f"photo {i + 1}/{len(paths)} · " if len(paths) > 1 else ""
+        progress(0.02, desc=prefix + "starting")
+        try:
+            r = run_job(_photo_job(src, out_path(src, ext=".png"), speed, resolution, depth, export),
+                        progress, prefix)
+        except gr.Error as e:                       # one bad photo doesn't sink the rest
+            failed.append(f"✗ {os.path.basename(src)}: {e.message}")
+            continue
+        if r["out"]:
+            shown.append((r["out"], os.path.basename(src)))
+            gray = r["out"][:-4] + "_gray.png"
+            files_out += [r["out"], gray] + ([r["export"]] if r["export"] else [])
+            last = r["export"] or r["out"]
+        if r["stopped"]:
+            break
+    n = len(shown)
+    stat = f"{'✅' if n == len(paths) else '⏹'} {n}/{len(paths)} photo{'s' if len(paths) != 1 else ''} done"
+    if len(paths) == 1 and n:
+        stat = r["stat"]
+    if EXPORT_MAP.get(export) == "prores":
+        stat += " · ProRes is for video, skipped"
+    if failed:
+        stat += " · " + " · ".join(failed)
+    return shown or None, stat, gr.File(value=files_out or None, visible=bool(files_out)), last
+
+
 def go(mode, video, files, start, end, grayscale, speed, fps_choice, resolution, depth, export,
-       progress=gr.Progress()):
-    """The primary action: one clip (Clip tab) or every file (Batch tab)."""
+       photos=None, progress=gr.Progress()):
+    """The primary action: one clip (Clip tab), every file (Batch tab) or every photo (Photo tab)."""
     save_settings({"grayscale": bool(grayscale), "speed": speed, "fps": fps_choice,
                    "resolution": resolution, "depth": depth, "export": export})
     _STOP_FLAG.clear()
+    if mode == "photo":
+        shown, stat, files_out, last = go_photos(photos, speed, resolution, depth, export, progress)
+        return None, stat, gr.skip(), last, _finder(last), shown, files_out
     if mode != "batch":
         if not video:
             raise gr.Error("Drop a video in first.")
@@ -496,7 +544,7 @@ def go(mode, video, files, start, end, grayscale, speed, fps_choice, resolution,
         r = run_job(_job(video, out_path(video), grayscale, speed, fps_choice, resolution,
                          depth, export, start, end), progress)
         last = r["export"] or r["out"]
-        return r["out"], r["stat"], gr.skip(), last, _finder(last)
+        return r["out"], r["stat"], gr.skip(), last, _finder(last), gr.skip(), gr.skip()
 
     paths = [f if isinstance(f, str) else f.name for f in (files or [])]
     if not paths:
@@ -527,7 +575,8 @@ def go(mode, video, files, start, end, grayscale, speed, fps_choice, resolution,
         stat += f" · {EXPORT_NAME[EXPORT_MAP[export]]} folders are in outputs/"
     if failed:
         stat += " · " + " · ".join(failed)
-    return last_video, stat, gr.File(value=files_out or None, visible=True), last, _finder(last)
+    return last_video, stat, gr.File(value=files_out or None, visible=True), last, _finder(last), \
+        gr.skip(), gr.skip()
 
 
 def preview(video, start, grayscale, speed, fps_choice, depth, progress=gr.Progress()):
@@ -630,6 +679,11 @@ def _pick(key, options, default):
     return v if v in options else default
 
 
+def _photo_label(photos):
+    n = len(photos or [])
+    return "Generate depth" if n <= 1 else f"Process {n} photos"
+
+
 def _batch_label(files):
     n = len(files or [])
     return "Process clips" if n == 0 else f"Process {n} clip{'s' if n != 1 else ''}"
@@ -639,7 +693,7 @@ with gr.Blocks(title="Depth Studio") as demo:
     with gr.Row():
         gr.Markdown(
             "## Depth Studio\n"
-            "Drop a video, get its depth map — runs locally in memory-bounded chunks, so it "
+            "Drop a video or photo, get its depth map — runs locally in memory-bounded chunks, so it "
             "**finishes any length**. The model stays warm between runs, so repeat runs start instantly."
         )
         quit_btn = gr.Button("Quit", variant="secondary", size="sm", scale=0, min_width=80)
@@ -660,6 +714,10 @@ with gr.Blocks(title="Depth Studio") as demo:
                     batch_in = gr.File(label="Videos", file_count="multiple", file_types=["video"])
                     gr.Markdown("Every clip runs with the settings below, one after another. "
                                 "Stop ends the batch after the current clip's partial is saved.")
+                with gr.Tab("Photo") as tab_photo:
+                    photo_in = gr.File(label="Photos", file_count="multiple", file_types=PHOTO_TYPES)
+                    gr.Markdown("JPG, PNG, WebP, TIFF or HEIC. Each photo gets a colour depth image, "
+                                "a grayscale one and, if chosen below, a 16-bit PNG or EXR.")
             with gr.Row():
                 speed = gr.Dropdown(choices=list(SPEED_MAP), value=_pick("speed", SPEED_MAP, "Balanced"),
                                     label="speed / quality", info="Fast is ~3× quicker")
@@ -687,11 +745,15 @@ with gr.Blocks(title="Depth Studio") as demo:
                                   placeholder="last run stats appear here")
         with gr.Column():
             out = gr.Video(label="Depth map", autoplay=True, loop=True, interactive=False)
+            photo_out = gr.Gallery(label="Depth map", visible=False, interactive=False, columns=1,
+                                   object_fit="contain", height=420, preview=True)
             with gr.Row():
                 finder_btn = gr.Button("Show in Finder", variant="secondary", size="sm",
                                        interactive=False, scale=0, min_width=150)
             batch_out = gr.File(label="Batch results", file_count="multiple", interactive=False,
                                 visible=False)
+            photo_files = gr.File(label="Saved files", file_count="multiple", interactive=False,
+                                  visible=False)
 
     with gr.Accordion("Device usage", open=True):
         with gr.Row():
@@ -713,13 +775,26 @@ with gr.Blocks(title="Depth Studio") as demo:
     plot_timer = gr.Timer(2.0)
     plot_timer.tick(sample_plot, outputs=[plot], queue=False)
 
-    # One primary action; its label follows the tab. Preview is a Clip-only action.
-    tab_clip.select(lambda: ("clip", gr.Button(value="Generate depth"), gr.Button(visible=True)),
-                    outputs=[mode, btn, prev_btn], queue=False)
-    tab_batch.select(lambda f: ("batch", gr.Button(value=_batch_label(f)), gr.Button(visible=False)),
-                     inputs=[batch_in], outputs=[mode, btn, prev_btn], queue=False)
+    # One primary action; its label follows the tab. Preview is a Clip-only action; the
+    # photo tab swaps the video result for a gallery and hides what photos don't use.
+    view = [mode, btn, prev_btn, fps_choice, grayscale, out, photo_out, photo_files]
+
+    def _view(m, files=None, photos=None):
+        photo = m == "photo"
+        label = {"clip": "Generate depth", "batch": _batch_label(files),
+                 "photo": _photo_label(photos)}[m]
+        return (m, gr.Button(value=label), gr.Button(visible=m == "clip"),
+                gr.Dropdown(visible=not photo), gr.Checkbox(visible=not photo),
+                gr.Video(visible=not photo), gr.Gallery(visible=photo),
+                gr.File(visible=False) if not photo else gr.skip())
+
+    tab_clip.select(lambda: _view("clip"), outputs=view, queue=False)
+    tab_batch.select(lambda f: _view("batch", files=f), inputs=[batch_in], outputs=view, queue=False)
+    tab_photo.select(lambda p: _view("photo", photos=p), inputs=[photo_in], outputs=view, queue=False)
     batch_in.change(lambda f, m: gr.Button(value=_batch_label(f)) if m == "batch" else gr.skip(),
                     inputs=[batch_in, mode], outputs=[btn], queue=False)
+    photo_in.change(lambda p, m: gr.Button(value=_photo_label(p)) if m == "photo" else gr.skip(),
+                    inputs=[photo_in, mode], outputs=[btn], queue=False)
 
     # Lock both run buttons while a job is in flight (no accidental double runs);
     # .then() re-enables them whether the run succeeded, stopped or errored.
@@ -731,8 +806,9 @@ with gr.Blocks(title="Depth Studio") as demo:
 
     settings = [grayscale, speed, fps_choice, resolution, depth, export]
     btn.click(_lock, outputs=[btn, prev_btn], queue=False).then(
-        go, inputs=[mode, inp, batch_in, start, end] + settings,
-        outputs=[out, run_stat, batch_out, last_path, finder_btn], api_name="generate").then(
+        go, inputs=[mode, inp, batch_in, start, end] + settings + [photo_in],
+        outputs=[out, run_stat, batch_out, last_path, finder_btn, photo_out, photo_files],
+        api_name="generate").then(
         _unlock, outputs=[btn, prev_btn], queue=False)
     prev_btn.click(_lock, outputs=[btn, prev_btn], queue=False).then(
         preview, inputs=[inp, start, grayscale, speed, fps_choice, depth],

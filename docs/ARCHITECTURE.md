@@ -1,6 +1,6 @@
 # Architecture
 
-How Depth Studio turns a video into a depth map on a 16 GB Apple Silicon Mac
+How Depth Studio turns a video, or a photo, into a depth map on a 16 GB Apple Silicon Mac
 without ever taking the machine down. Read this before changing `worker.py`,
 `app.py` or anything under `vda/`.
 
@@ -35,13 +35,19 @@ run.sh  (supervisor: restarts app.py if it dies, exits on a clean quit / exit 0)
 | Direction | Message |
 |---|---|
 | stdin | `{"cmd":"job","inp","out","grayscale","res","input_size","target_fps","maxf","model","start","end","export"}` |
+| stdin | `{"cmd":"job","kind":"photo","inp","out","res","input_size","model","export"}` one photo: `out` is the colour `.png`, `export` is `""`, `png16` or `exr` |
 | stdin | `{"cmd":"cancel"}` stop and finalize a playable partial · `{"cmd":"trim"}` drop caches, stay warm · `{"cmd":"ping"}` · `{"cmd":"quit"}` |
 | stdout | `READY` · `INFO …` · `STAGE <name>` · `PROGRESS <done> <total>` · `EXPORT <done> <total>` · `GPU <gb>` · `TRIMMED <before> <after>` · `PONG` |
-| stdout | `DONE {"out","frames","secs","peak_gb","partial","export"}` (JSON, so paths with spaces are safe) or `ERROR <msg>` |
+| stdout | `DONE {"out","frames","secs","peak_gb","partial","export"}` (JSON, so paths with spaces are safe) or `ERROR <msg>`. A photo's `DONE` adds `"kind":"photo"` and `"gray"`, with `frames` 1 |
 
 `model` is `relative` (default) or `metric`. `start` / `end` are seconds, where
 an `end` of 0 means the end of the clip. `export` is `""`, `png16`, `exr` or
 `prores`. SIGTERM behaves like `cancel`, then quits.
+
+A photo job has no `PROGRESS` or `EXPORT` lines: it is one model window, so the UI
+shows `STAGE inferring` until `DONE`. `cancel` before the window finishes gives
+`ERROR cancelled…`. The UI treats the job like any other, so the RSS and pressure
+watchdogs, Stop and the dead-worker handling all apply.
 
 **Keep stderr out of stdout.** Merged stderr once glued tqdm output onto `PROGRESS`
 lines and broke parsing. `bench.py` and the tests follow the same rule.
@@ -88,6 +94,33 @@ lines and broke parsing. `bench.py` and the tests follow the same rule.
 
    A Stop exports what was finished. The cache is deleted afterwards, and free disk
    space is checked before the run starts.
+
+## Photos
+
+`run_photo()` in `worker.py`, chosen by `"kind":"photo"` at the top of `run_job()`.
+
+1. **Read**: OpenCV `imread` in colour. It applies EXIF orientation, so output lines up
+   with the photo as displayed. HEIC/HEIF go through macOS `sips` into a temp PNG
+   (OpenCV can't read them). Photos over 200 MP are refused before decoding.
+2. **Feed size**: `feed_dims()`, as for video. A 6000×4000 photo is shrunk to the
+   network's own size (784×518 at Best) with `INTER_AREA`, so peak memory doesn't
+   depend on the photo's size.
+3. **One window**: `infer_video_depth()` pads any clip to a full 32-frame window by
+   repeating its last frame, the same padding it applies to the tail of every video. A
+   1-frame input therefore runs one window of 32 identical frames, and frame 0 is the
+   answer. Measured: frame 0 of a 1-frame call equals frame 0 of a 32-identical-frame
+   call exactly, and frames 0 and 31 correlate at 0.99998. With no earlier window there
+   is no seam alignment. Peak memory equals the fit probe's dummy window.
+4. **No separate fit probe**: the real run is the probe. On an out-of-memory error it
+   reclaims the cache (outside the `except`, see Gotchas) and retries 56 lower, down to
+   294. A reduction is reported with the same `INFO auto-reduced` line.
+5. **Normalize and write**: nearness (metric → 1/m), 1st–99th percentile to 8 bits,
+   bicubic upscale to the output size (`res` caps the long side, else the photo's size),
+   then turbo and grayscale PNGs. PNG16 uses the 0.1–99.9 range on the float depth, and
+   EXR the raw depth, linear-upscaled. ProRes is refused for photos.
+
+The UI's Photo tab loops over the dropped photos, one job each, like Batch does, and
+shows the colour images in a gallery.
 
 Decode, infer and encode overlap through bounded queues, so the CPU and GPU work
 at the same time without raising peak memory.

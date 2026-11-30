@@ -69,6 +69,10 @@ class Worker:
             if line.startswith("ERROR"):
                 return None, line[6:], seen
 
+    def photo(self, inp, out, timeout=120, **kw):
+        """Run one photo job. Returns (result dict | None, error str | None, all lines)."""
+        return self.job(inp, out, timeout=timeout, kind="photo", **kw)
+
     def close(self):
         if self.proc.poll() is None:
             self.send({"cmd": "quit"})
@@ -83,6 +87,25 @@ def worker(tmp_path_factory):
     w = Worker(tmp_path_factory.mktemp("logs") / "worker.log")
     yield w
     w.close()
+
+
+@pytest.fixture(scope="session")
+def photos(tmp_path_factory):
+    """Photos cut from the bundled clip (frame 30, 960x540): JPG, PNG, WebP, TIFF, plus
+    a 6000x4000 JPG for the big-photo case. Returns {name: path}."""
+    import cv2
+    d = tmp_path_factory.mktemp("photos")
+    cap = cv2.VideoCapture(DAVIS)
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 30)
+    frame = cap.read()[1]
+    cap.release()
+    out = {}
+    for ext in ("jpg", "png", "webp", "tif"):
+        out[ext] = str(d / f"coaster.{ext}")
+        cv2.imwrite(out[ext], frame)
+    out["big"] = str(d / "big.jpg")
+    cv2.imwrite(out["big"], cv2.resize(frame, (6000, 4000), interpolation=cv2.INTER_CUBIC))
+    return out
 
 
 def frame_count(path):

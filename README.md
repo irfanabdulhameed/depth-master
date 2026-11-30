@@ -5,7 +5,7 @@
 <h1 align="center">Depth Studio</h1>
 
 <p align="center">
-  Video in, depth map out, on your Mac's own GPU.<br>
+  Video or photo in, depth map out, on your Mac's own GPU.<br>
   Private, any length, and it never freezes the machine.
 </p>
 
@@ -30,6 +30,8 @@ You need an Apple Silicon Mac (tuned on an M4 with 16 GB) and Python 3.11
 
 - **Stable depth video.** Warm-to-cool colour or clean grayscale. Depth stays
   steady from frame to frame instead of flickering.
+- **Photos too.** Drop in JPG, PNG, WebP, TIFF or HEIC photos and get a colour
+  depth image, a grayscale one and an optional 16-bit PNG or EXR for each.
 - **16-bit masters for compositing.** 16-bit PNG, raw EXR or ProRes 4444, ready
   for After Effects, Blender or Resolve.
 - **Relative or metric depth.** Metric gives real distance in meters.
@@ -48,7 +50,8 @@ You need an Apple Silicon Mac (tuned on an M4 with 16 GB) and Python 3.11
 
 | Control | What it does |
 |---|---|
-| **Clip / Batch** | One clip, or many clips with the same settings, one after another. |
+| **Clip / Batch / Photo** | One clip, many clips with the same settings, or one or more photos. |
+| **Photo** | Drop in photos and press Generate. Speed / quality, output resolution, depth type and the 16-bit master apply. Process fps, grayscale, trim and Preview are video-only. ProRes is skipped for photos. |
 | **Trim** | Start and end in seconds. An end of 0 means the end of the clip. |
 | **Speed / quality** | Fast (~3× quicker), Balanced or Best. |
 | **Process fps** | Original, 24 or 15. Fewer frames process proportionally faster. |
@@ -73,7 +76,17 @@ fog or depth of field. The 16-bit master stays smooth.
   <br><sub>Same patch of street, same levels stretch, 3× zoom. Left: 8-bit MP4 preview. Right: 16-bit master.</sub>
 </p>
 
-| Format | Saved as | Values |
+Photos get the same masters as single images, next to the colour result
+(`<photo>_depth_<n>.png`):
+
+| Photo output | Saved as | Values |
+|---|---|---|
+| **Colour** | `<photo>_depth_<n>.png` | Turbo map, near = warm (the preview) |
+| **Grayscale** | `<photo>_depth_<n>_gray.png` | 8-bit, near = white. Always saved |
+| **16-bit PNG** | `<photo>_depth_<n>_png16.png` | 0–65535, near = white |
+| **EXR** | `<photo>_depth_<n>.exr` | Raw float: relative inverse depth, or meters with Metric |
+
+| Video format | Saved as | Values |
 |---|---|---|
 | **16-bit PNG** | `<clip>_depth_<n>_png16/depth_000001.png …` | 0–65535, near = white |
 | **EXR** | `<clip>_depth_<n>_exr/depth_000001.exr …` | Raw float: relative inverse depth, or meters with Metric |
@@ -125,7 +138,7 @@ rules not to break are in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest tests/ -q          # 20 end-to-end tests, ~2 min on the GPU
+.venv/bin/python -m pytest tests/ -q          # 31 end-to-end tests, ~3 min on the GPU
 .venv/bin/python bench.py worker              # cold + warm timing, steady fps, peak memory
 .venv/bin/python docs/make_images.py          # regenerate every README image from real output
 ```

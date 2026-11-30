@@ -21,6 +21,9 @@ Protocol: one JSON object per stdin line.
   {"cmd":"job", "inp","out","grayscale","res","input_size","target_fps","maxf",
                 "model":"relative|metric", "start":<s>, "end":<s, 0=end>,
                 "export":"|png16|exr|prores"}
+  {"cmd":"job", "kind":"photo", "inp":<image>, "out":<colour .png>, "res","input_size",
+                "model", "export":"|png16|exr"}   one photo: writes <out>, <out>_gray.png and
+                the optional 16-bit PNG / EXR next to it; DONE carries "gray" too
   {"cmd":"cancel"}   stop current job, finalize partial output
   {"cmd":"trim"}     release cached GPU/CPU memory (stays warm)
   {"cmd":"ping"} | {"cmd":"quit"}
@@ -29,7 +32,7 @@ stdout lines: READY | INFO ... | STAGE <s> | PROGRESS <done> <total> |
   DONE {"out","frames","secs","peak_gb","partial","export"} | ERROR <msg>
 stderr is diagnostics only (tqdm etc.) — keep it out of the protocol pipe.
 """
-import os, sys, gc, json, time, signal, threading, queue, resource, shutil
+import os, sys, gc, json, time, signal, threading, queue, resource, shutil, subprocess, tempfile
 
 # Must be set before torch import. High-watermark caps the MPS allocator at a
 # fraction of the GPU's recommended working set — beyond it we get a clean
@@ -374,8 +377,162 @@ def export_pass(fmt, raw_path, n, feed_w, feed_h, out_w, out_h, fps, lo, hi, met
     return dest
 
 
+# ---------------------------------------------------------------- photo job
+PHOTO_MAX_PIXELS = 200e6    # refuse absurd images before decoding them (RAM)
+PHOTO_EXPORTS = ("png16", "exr")
+
+
+def read_photo(path):
+    """Photo → BGR uint8, EXIF orientation applied (cv2's default). HEIC/HEIF go
+    through macOS `sips`, which OpenCV can't read."""
+    tmpdir = None
+    try:
+        if os.path.splitext(path)[1].lower() in (".heic", ".heif"):
+            tmpdir = tempfile.mkdtemp(prefix="ds_heic_")
+            conv = os.path.join(tmpdir, "p.png")
+            subprocess.run(["/usr/bin/sips", "-s", "format", "png", path, "--out", conv],
+                           capture_output=True, timeout=120)
+            if not os.path.exists(conv):
+                raise ValueError("cannot convert this HEIC photo")
+            path = conv
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                if im.size[0] * im.size[1] > PHOTO_MAX_PIXELS:
+                    raise ValueError(f"photo is too large ({im.size[0]}x{im.size[1]})")
+        except ValueError:
+            raise
+        except Exception as e:
+            if type(e).__name__ == "DecompressionBombError":     # PIL's own guard, ~179 MP
+                raise ValueError("photo is too large") from None
+            pass                      # unreadable by PIL: let OpenCV decide below
+        bgr = cv2.imread(path, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            raise ValueError("cannot open image")
+        return bgr
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_photo(job):
+    """One photo → depth. The video model works on 32-frame windows; for a single
+    image `infer_video_depth` pads the clip by repeating the frame to fill one window
+    (the same padding it uses for the tail of any clip), and frame 0 is the answer.
+    Depth comes back at the feed size, then is upscaled to the output size."""
+    _CANCEL.clear()
+    inp, out = job["inp"], job["out"]
+    res = int(job.get("res", 0))
+    input_size = int(job.get("input_size", 384))
+    kind = "metric" if job.get("model") == "metric" else "relative"
+    metric = kind == "metric"
+    export = job.get("export") or ""
+    if export and export not in PHOTO_EXPORTS:
+        say(f"ERROR {export} is for video, photos can save png16 or exr")
+        return
+    try:
+        mdl = get_model(kind)
+    except FileNotFoundError as e:
+        say(f"ERROR {e}")
+        return
+    try:
+        bgr = read_photo(inp)
+    except Exception as e:
+        say(f"ERROR {str(e)[:200]}")
+        return
+    src_h, src_w = bgr.shape[:2]
+
+    global _LAST_SHAPE
+    if DEV == "mps" and (kind, input_size) != _LAST_SHAPE:
+        gc.collect()
+        torch.mps.empty_cache()
+    _LAST_SHAPE = (kind, input_size)
+
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    del bgr
+    out_scale = min(1.0, res / max(src_h, src_w)) if res > 0 else 1.0
+    out_w, out_h = int(round(src_w * out_scale)), int(round(src_h * out_scale))
+
+    t0 = time.time()
+    say("STAGE inferring")
+    requested, size = input_size, input_size
+    depths = None
+
+    def cb(_win, _nwin):
+        if _CANCEL.is_set():
+            raise Stopped()
+
+    try:
+        while depths is None:
+            fw, fh, dz = feed_dims(src_w, src_h, size)
+            frame = cv2.resize(rgb, (fw, fh), interpolation=cv2.INTER_AREA) if dz else rgb
+            say(f"INFO src={src_w}x{src_h} feed={fw}x{fh} out={out_w}x{out_h} input_size={size} "
+                f"model={kind} photo=1 export={export or 'none'}")
+            oom = False
+            try:
+                depths, _ = mdl.infer_video_depth(frame[None], 0, input_size=size, device=DEV,
+                                                  fp32=True, progress_callback=cb)
+            except RuntimeError as e:
+                if DEV != "mps" or ("memory" not in str(e).lower() and "MPS" not in str(e)):
+                    raise
+                oom = True
+            if oom:                       # reclaim OUTSIDE the except block (see ARCHITECTURE)
+                gc.collect()
+                torch.mps.empty_cache()
+                torch.mps.synchronize()
+                if size - 56 < 294:
+                    say("ERROR gpu-memory-ceiling: this photo doesn't fit in memory — "
+                        "try a lower resolution")
+                    return
+                size -= 56
+                say(f"INFO quality {size + 56} won't fit this machine, trying {size}")
+    except Stopped:
+        say("ERROR cancelled before the photo was ready")
+        return
+    if size != requested:
+        say(f"INFO auto-reduced quality {requested}->{size} to fit this machine's memory")
+
+    d = np.ascontiguousarray(depths[0], dtype=np.float32)
+    del depths
+    vis = to_vis(d, metric)
+    lo, hi = float(np.percentile(vis, 1.0)), float(np.percentile(vis, 99.0))
+    u8 = np.clip((vis - lo) * (255.0 / (hi - lo if hi - lo > 1e-6 else 1.0)), 0, 255).astype(np.uint8)
+    up = (out_w, out_h) != (d.shape[1], d.shape[0])
+    if up:
+        u8 = cv2.resize(u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+
+    base = os.path.splitext(out)[0]
+    gray_path = base + "_gray.png"
+    cv2.imwrite(out, cv2.cvtColor(LUT[u8], cv2.COLOR_RGB2BGR))
+    cv2.imwrite(gray_path, u8)
+
+    export_path = None
+    if export == "png16":
+        glo, ghi = float(np.percentile(vis, 0.1)), float(np.percentile(vis, 99.9))
+        v = (vis - glo) * (65535.0 / (ghi - glo if ghi - glo > 1e-9 else 1.0))
+        if up:
+            v = cv2.resize(v, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+        export_path = base + "_png16.png"
+        cv2.imwrite(export_path, np.clip(v, 0, 65535).astype(np.uint16))
+    elif export == "exr":
+        e = cv2.resize(d, (out_w, out_h), interpolation=cv2.INTER_LINEAR) if up else d
+        export_path = base + ".exr"
+        cv2.imwrite(export_path, e, [cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_FLOAT,
+                                     cv2.IMWRITE_EXR_COMPRESSION, cv2.IMWRITE_EXR_COMPRESSION_ZIP])
+    del rgb, d, vis, u8
+    gc.collect()
+    if DEV == "mps":
+        torch.mps.empty_cache()
+        say(f"GPU {gpu_gb():.2f}")
+    say("DONE " + json.dumps({"out": out, "gray": gray_path, "frames": 1,
+                              "secs": round(time.time() - t0, 1), "peak_gb": round(rss_gb(), 2),
+                              "partial": 0, "export": export_path, "kind": "photo"}))
+
+
 # ---------------------------------------------------------------- job
 def run_job(job):
+    if job.get("kind") == "photo":
+        return run_photo(job)
     _CANCEL.clear()
     inp = job["inp"]
     out = job["out"]

@@ -53,12 +53,15 @@ def path(v):
 
 # The Show-in-Finder button isn't an API output: /generate returns
 # (video, stats, batch files, last path) and /preview (video, stats, last path).
+# Photo runs also return (gallery, saved files) after those four.
 def generate(client, mode="clip", video=None, files=None, start=0, end=0, grayscale=False,
              speed="Fast", fps="Original", res="540p (fastest)", depth="Relative",
-             export="None (MP4 preview only)"):
-    return client.predict(mode, handle_file(video) if video else None,
-                          [handle_file(f) for f in files] if files else None,
-                          start, end, grayscale, speed, fps, res, depth, export, api_name="/generate")
+             export="None (MP4 preview only)", photos=None, full=False):
+    r = client.predict(mode, handle_file(video) if video else None,
+                       [handle_file(f) for f in files] if files else None,
+                       start, end, grayscale, speed, fps, res, depth, export,
+                       [handle_file(f) for f in photos] if photos else None, api_name="/generate")
+    return r if full else r[:4]
 
 
 def test_generate_with_trim_and_png16(app):
@@ -99,6 +102,36 @@ def test_empty_batch_message(app):
     _, client = app
     with pytest.raises(Exception, match="Add one or more videos"):
         generate(client, mode="batch")
+
+
+def test_photo_tab_generates_every_output(app, photos):
+    _, client = app
+    _, stat, _, last, gallery, saved = generate(client, mode="photo", photos=[photos["jpg"]], res="Match input",
+                                                export="16-bit PNG sequence", full=True)
+    assert stat.startswith("✅ done") and "photo in" in stat and "16-bit PNG saved" in stat
+    assert last.endswith("_png16.png") and os.path.basename(last).startswith("coaster_depth_")
+    shown = [g["image"] for g in gallery]
+    assert len(shown) == 1 and shown[0].endswith(".png")           # the colour image is the preview
+    import cv2
+    assert cv2.imread(shown[0]).shape == (540, 960, 3)
+    names = sorted(os.path.basename(f["path"] if isinstance(f, dict) else f) for f in saved["value"])
+    assert len(names) == 3 and any(n.endswith("_gray.png") for n in names)
+    assert cv2.imread(last, cv2.IMREAD_UNCHANGED).dtype.name == "uint16"
+
+
+def test_photo_tab_many_photos_and_prores_note(app, photos):
+    _, client = app
+    _, stat, _, last, gallery, saved = generate(client, mode="photo", photos=[photos["png"], photos["webp"]],
+                                                export="ProRes 4444 .mov (12-bit)", full=True)
+    assert "2/2 photos done" in stat and "ProRes is for video" in stat
+    assert len(gallery) == 2 and len(saved["value"]) == 4          # colour + gray each
+    assert os.path.exists(last)
+
+
+def test_empty_photo_message(app):
+    _, client = app
+    with pytest.raises(Exception, match="Drop one or more photos"):
+        generate(client, mode="photo")
 
 
 def test_quit_stops_server_cleanly(app):
